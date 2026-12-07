@@ -280,6 +280,13 @@ jobs:
             # Skip assets uploaded by an earlier attempt. latest.json is
             # regenerated on every run, so a re-run with rebuilt bundles may
             # leave an older manifest on Gitee; replace it manually if needed.
+            # Gitee's latest endpoint can return prereleases; never mirror the
+            # updater manifest for prerelease builds.
+            if [ "$PRERELEASE" = "true" ] && [ "$filename" = "latest.json" ]; then
+              echo "Skipping latest.json for prerelease on Gitee"
+              continue
+            fi
+
             if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$filename"; then
               echo "Skipping existing Gitee asset: ${filename}"
               continue
