@@ -4,13 +4,48 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: write
 
+# Avoid overlapping runs for the same tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # Create the release once, up front. If every matrix leg created/found the
+  # release itself they would race on the GitHub API and can create duplicates.
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      # gh resolves the repository from the git remote, so this job needs a
+      # checkout even though it only talks to the API.
+      - uses: actions/checkout@v4
+
+      - name: Create draft release once
+        id: create
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          release_id="$(gh release view "$TAG" --json databaseId -q .databaseId 2>/dev/null || true)"
+          if [ -z "$release_id" ]; then
+            gh release create "$TAG" \
+              --draft \
+              --verify-tag \
+              --title "Super S3 $TAG" \
+              --notes "See the assets to download the installer for your platform."
+            release_id="$(gh release view "$TAG" --json databaseId -q .databaseId)"
+          fi
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -75,50 +110,76 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      # Build legs upload only. Release creation happened above and
+      # latest.json is generated once by the publish job.
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Super S3 ${{ github.ref_name }}"
-          releaseBody: "See the assets to download the installer for your platform."
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          includeUpdaterJson: false
+          retryAttempts: 3
           args: ${{ matrix.rustTarget && format('--target {0}', matrix.rustTarget) || '' }}
 
+  publish:
+    needs: [create-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate latest.json and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p sigs
+          gh release download "$TAG" --pattern "*.sig" --dir sigs --clobber
+          gh release view "$TAG" --json assets -q '.assets[].name' > assets.txt
+
+          # A single writer builds the manifest from all platforms' signatures.
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" python3 scripts/generate-latest-json.py
+
+          gh release upload "$TAG" latest.json --clobber
+          gh release edit "$TAG" --draft=false
+
   sync-to-gitee:
-    needs: build
+    needs: publish
     runs-on: ubuntu-latest
     steps:
       - name: Get GitHub Release info
         id: gh_release
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-          # Wait for draft release to be fully created
-          sleep 10
-
-          # Get the release by tag (include drafts)
-          RELEASE_JSON=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+          RELEASE_JSON=$(curl -sS --fail -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             "https://api.github.com/repos/${{ github.repository }}/releases")
 
-          # Find the release matching this tag
-          RELEASE_ID=$(echo "$RELEASE_JSON" | jq -r ".[] | select(.tag_name==\"${TAG}\") | .id")
+          RELEASE_ID=$(echo "$RELEASE_JSON" | jq -r "first(.[] | select(.tag_name==\"${TAG}\")) | .id // empty")
+          if [ -z "$RELEASE_ID" ]; then
+            echo "No GitHub Release found for ${TAG}"
+            exit 1
+          fi
           echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
           echo "Found GitHub Release ID: ${RELEASE_ID}"
 
       - name: Download GitHub Release assets
         run: |
+          set -euo pipefail
           mkdir -p assets
-          ASSETS_JSON=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+          ASSETS_JSON=$(curl -sS --fail -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             "https://api.github.com/repos/${{ github.repository }}/releases/${{ steps.gh_release.outputs.release_id }}/assets")
 
           echo "$ASSETS_JSON" | jq -r '.[] | "\(.id) \(.name)"' | while read -r id name; do
             echo "Downloading: ${name}"
-            curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            curl -sSL --fail -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
               -H "Accept: application/octet-stream" \
               "https://api.github.com/repos/${{ github.repository }}/releases/assets/${id}" \
               -o "assets/${name}"
@@ -131,63 +192,84 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${{ steps.gh_release.outputs.tag }}"
           OWNER="weiguoliu"
           REPO="super-s3"
 
-          # Create Gitee Release
-          RESPONSE=$(curl -s -X POST \
-            "https://gitee.com/api/v5/repos/${OWNER}/${REPO}/releases" \
-            -H "Content-Type: application/json" \
-            -d "{
-              \"access_token\": \"${GITEE_TOKEN}\",
-              \"tag_name\": \"${TAG}\",
-              \"target_commitish\": \"${GITHUB_SHA}\",
-              \"name\": \"Super S3 ${TAG}\",
-              \"body\": \"See the assets to download the installer for your platform.\",
-              \"prerelease\": false
-            }")
+          # Reuse an existing release so a re-run can backfill missing assets.
+          EXISTING=$(curl -sS --fail \
+            "https://gitee.com/api/v5/repos/${OWNER}/${REPO}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}")
+          RELEASE_ID=$(echo "$EXISTING" | jq -r '.id // empty')
 
-          RELEASE_ID=$(echo "$RESPONSE" | jq -r '.id')
-          echo "Created Gitee Release ID: ${RELEASE_ID}"
-
-          if [ "$RELEASE_ID" = "null" ] || [ -z "$RELEASE_ID" ]; then
-            echo "Failed to create Gitee Release:"
-            echo "$RESPONSE"
-            exit 1
+          if [ -n "$RELEASE_ID" ]; then
+            echo "Reusing Gitee Release ID: ${RELEASE_ID}"
+          else
+            RESPONSE=$(curl -sS --fail -X POST \
+              "https://gitee.com/api/v5/repos/${OWNER}/${REPO}/releases" \
+              -H "Content-Type: application/json" \
+              -d "{
+                \"access_token\": \"${GITEE_TOKEN}\",
+                \"tag_name\": \"${TAG}\",
+                \"target_commitish\": \"${GITHUB_SHA}\",
+                \"name\": \"Super S3 ${TAG}\",
+                \"body\": \"See the assets to download the installer for your platform.\",
+                \"prerelease\": false
+              }")
+            RELEASE_ID=$(echo "$RESPONSE" | jq -r '.id // empty')
+            if [ -z "$RELEASE_ID" ]; then
+              echo "Failed to create Gitee Release:"
+              echo "$RESPONSE"
+              exit 1
+            fi
+            EXISTING="$RESPONSE"
+            echo "Created Gitee Release ID: ${RELEASE_ID}"
           fi
 
-          # Upload assets to Gitee Release
-          # Limit to 30MB due to cross-border network instability
+          EXISTING_ASSETS=$(echo "$EXISTING" | jq -r '(.assets // [])[].name')
+
           MAX_SIZE=$((30 * 1024 * 1024))
 
-          # Sort files: Windows installers first, then others
           FILES=$(ls assets/ 2>/dev/null | sort -t. -k1,1 | awk '
             /\.(exe|msi|nsis)/ { win[NR]=$0; next }
             { others[NR]=$0 }
             END { for(i in win) print win[i]; for(i in others) print others[i] }
           ')
 
+          FAILED=0
           for filename in $FILES; do
             file="assets/${filename}"
             [ -f "$file" ] || continue
+
+            # Skip assets uploaded by an earlier attempt. latest.json is
+            # regenerated on every run, so a re-run with rebuilt bundles may
+            # leave an older manifest on Gitee; replace it manually if needed.
+            if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$filename"; then
+              echo "Skipping existing Gitee asset: ${filename}"
+              continue
+            fi
+
             filesize=$(stat -c%s "$file")
             if [ "$filesize" -gt "$MAX_SIZE" ]; then
               echo "Skipping ${filename} ($(( filesize / 1024 / 1024 ))MB exceeds 30MB limit)"
               continue
             fi
             echo "Uploading to Gitee: ${filename} ($(( filesize / 1024 / 1024 ))MB)"
-            UPLOAD_RESPONSE=$(curl -s -S --retry 2 --retry-delay 5 \
+            if ! curl -sS --fail --retry 2 --retry-delay 5 \
               -X POST \
               "https://gitee.com/api/v5/repos/${OWNER}/${REPO}/releases/${RELEASE_ID}/attach_files" \
               -F "access_token=${GITEE_TOKEN}" \
-              -F "file=@${file}")
-            CURL_EXIT=$?
-            echo "$UPLOAD_RESPONSE"
-            if [ $CURL_EXIT -ne 0 ]; then
-              echo "Warning: Upload failed for ${filename} (curl exit code: ${CURL_EXIT})"
+              -F "file=@${file}"; then
+              echo ""
+              echo "Error: upload failed for ${filename}"
+              FAILED=$((FAILED + 1))
             fi
             echo ""
           done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "${FAILED} asset(s) failed to upload to Gitee"
+            exit 1
+          fi
 
           echo "Gitee Release sync completed!"
