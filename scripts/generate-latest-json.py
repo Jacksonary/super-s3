@@ -62,22 +62,23 @@ def main() -> None:
             "url": f"{base_url}/{asset}",
         }
 
-    # macOS and Windows always produce updater bundles; Linux formats depend on
-    # the bundle config (AppImage / deb / rpm).
+    # macOS always produces an app bundle; Linux and Windows formats depend on
+    # the bundle config (AppImage/deb/rpm, MSI/NSIS).
     app = one(".app.tar.gz")
-    exe = one(".exe")
+    exe = one(".exe", required=False)
+    msi = one(".msi", required=False)
     appimage = one(".AppImage", required=False)
     deb = one(".deb", required=False)
     rpm = one(".rpm", required=False)
 
     if not (appimage or deb or rpm):
         sys.exit("no Linux updater artifact found (AppImage/deb/rpm)")
+    if not (exe or msi):
+        sys.exit("no Windows updater artifact found (exe/msi)")
 
     platforms: dict[str, dict[str, str]] = {
         "darwin-aarch64": entry(app),
         "darwin-aarch64-app": entry(app),
-        "windows-x86_64": entry(exe),
-        "windows-x86_64-nsis": entry(exe),
     }
     if appimage:
         platforms["linux-x86_64"] = entry(appimage)
@@ -86,6 +87,15 @@ def main() -> None:
         platforms["linux-x86_64-deb"] = entry(deb)
     if rpm:
         platforms["linux-x86_64-rpm"] = entry(rpm)
+    if msi:
+        # Match tauri-action's default: the generic Windows key prefers MSI
+        # when both MSI and NSIS installers are produced.
+        platforms["windows-x86_64"] = entry(msi)
+        platforms["windows-x86_64-msi"] = entry(msi)
+    if exe:
+        if not msi:
+            platforms["windows-x86_64"] = entry(exe)
+        platforms["windows-x86_64-nsis"] = entry(exe)
 
     latest = {
         "version": version,
