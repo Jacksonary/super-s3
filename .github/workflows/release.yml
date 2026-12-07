@@ -140,6 +140,16 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      # The checked-in NSIS template predates the current Tauri CLI and breaks
+      # prerelease Windows builds. Use the CLI's default template for
+      # prereleases; stable builds keep the custom template for now.
+      - name: Use default NSIS template for prerelease (Windows)
+        if: matrix.target == 'windows' && needs.resolve.outputs.prerelease == 'true'
+        shell: bash
+        run: |
+          jq 'del(.bundle.windows.nsis.template)' src-tauri/tauri.conf.json > tmp.json
+          mv tmp.json src-tauri/tauri.conf.json
+
       # Build legs upload only. Release creation happened above and
       # latest.json is generated once by the publish job.
       - name: Build Tauri app
