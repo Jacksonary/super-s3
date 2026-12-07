@@ -14,9 +14,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - name: Validate release tag
+        id: v
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          # X.Y.Z or X.Y.Z-alpha/beta/rc[.N]; +build metadata is rejected.
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Refusing to build with non-semver tag '${TAG}'"
+            exit 1
+          fi
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE=true
+          else
+            PRERELEASE=false
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
   # Create the release once, up front. If every matrix leg created/found the
   # release itself they would race on the GitHub API and can create duplicates.
   create-release:
+    needs: resolve
     runs-on: ubuntu-latest
     outputs:
       release_id: ${{ steps.create.outputs.release_id }}
@@ -31,21 +59,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
           set -euo pipefail
           release_id="$(gh release view "$TAG" --json databaseId -q .databaseId 2>/dev/null || true)"
           if [ -z "$release_id" ]; then
-            gh release create "$TAG" \
-              --draft \
-              --verify-tag \
+            args=(--draft --verify-tag --latest=false \
               --title "Super S3 $TAG" \
-              --notes "See the assets to download the installer for your platform."
+              --notes "See the assets to download the installer for your platform.")
+            if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+            gh release create "$TAG" "${args[@]}"
             release_id="$(gh release view "$TAG" --json databaseId -q .databaseId)"
           fi
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: create-release
+    needs: [resolve, create-release]
     strategy:
       fail-fast: false
       matrix:
@@ -65,8 +94,9 @@ jobs:
 
       - name: Set version from tag
         shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           echo "Setting version to: ${VERSION}"
 
           # package.json
@@ -124,7 +154,7 @@ jobs:
           args: ${{ matrix.rustTarget && format('--target {0}', matrix.rustTarget) || '' }}
 
   publish:
-    needs: [create-release, build]
+    needs: [resolve, create-release, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -135,6 +165,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
           set -euo pipefail
 
@@ -146,10 +177,14 @@ jobs:
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" python3 scripts/generate-latest-json.py
 
           gh release upload "$TAG" latest.json --clobber
-          gh release edit "$TAG" --draft=false
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          fi
 
   sync-to-gitee:
-    needs: publish
+    needs: [resolve, publish]
     runs-on: ubuntu-latest
     steps:
       - name: Get GitHub Release info
@@ -191,6 +226,7 @@ jobs:
       - name: Create Gitee Release and upload assets
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
           set -euo pipefail
           TAG="${{ steps.gh_release.outputs.tag }}"
@@ -214,7 +250,7 @@ jobs:
                 \"target_commitish\": \"${GITHUB_SHA}\",
                 \"name\": \"Super S3 ${TAG}\",
                 \"body\": \"See the assets to download the installer for your platform.\",
-                \"prerelease\": false
+                \"prerelease\": ${PRERELEASE}
               }")
             RELEASE_ID=$(echo "$RESPONSE" | jq -r '.id // empty')
             if [ -z "$RELEASE_ID" ]; then
