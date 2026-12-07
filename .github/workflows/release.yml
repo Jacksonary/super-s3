@@ -151,7 +151,9 @@ jobs:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           includeUpdaterJson: false
           retryAttempts: 3
-          args: ${{ matrix.rustTarget && format('--target {0}', matrix.rustTarget) || '' }}
+          # MSI rejects non-numeric prerelease identifiers, so prerelease
+          # Windows builds use NSIS only.
+          args: ${{ matrix.rustTarget && format('--target {0}', matrix.rustTarget) || '' }} ${{ matrix.target == 'windows' && needs.resolve.outputs.prerelease == 'true' && '--bundles nsis' || '' }}
 
   publish:
     needs: [resolve, create-release, build]
