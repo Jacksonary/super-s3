@@ -73,20 +73,27 @@
 | macOS | `~/Library/Application Support/super-s3/config.yaml` |
 | Windows | `%APPDATA%\super-s3\config.yaml` |
 
-配置格式（YAML 列表，每项一个云账号）：
+### 凭据存储
+
+Access Key / Secret Key 默认不会明文保存在 `config.yaml` 中：
+
+| 系统 | 存储方式 |
+|------|----------|
+| macOS | 使用 AES-256-GCM 加密保存在 `~/Library/Application Support/super-s3/secrets/`（`secrets.key` 与 `secrets.enc`，仅当前用户可读写）。应用不访问 Keychain，因此未签名版本不会反复弹出钥匙串授权窗口。 |
+| Windows / Linux | 系统凭据存储（Windows Credential Manager / Linux Secret Service）。若系统凭据存储不可用，凭据会回退为明文保存在 `config.yaml` 中。 |
+
+配置格式（YAML 列表，每项一个云账号；凭据由应用管理）：
 
 ```yaml
-- name: "华为云 OBS"           # 可选，不填自动识别
-  ak: YOUR_ACCESS_KEY
-  sk: YOUR_SECRET_KEY
+- id: "0f7c2a1e-..."              # 自动生成
+  name: "华为云 OBS"               # 可选，不填自动识别
   endpoint: "https://obs.cn-east-3.myhuaweicloud.com"
   region: cn-east-3
-  buckets:                     # 留空则列出全部桶
+  buckets:                         # 留空则列出全部桶
     - my-bucket-1
 
-- name: "阿里云 OSS"
-  ak: YOUR_ACCESS_KEY
-  sk: YOUR_SECRET_KEY
+- id: "8a4d3b2c-..."
+  name: "阿里云 OSS"
   endpoint: "https://oss-cn-beijing.aliyuncs.com"
   region: oss-cn-beijing
   buckets: []
@@ -94,12 +101,12 @@
 
 | 字段 | 必填 | 说明 |
 |------|------|------|
-| `ak` | 是 | Access Key ID |
-| `sk` | 是 | Secret Access Key |
+| `id` | 自动 | 应用分配的账号标识 |
+| `name` | 否 | 显示名称，不填自动根据 endpoint 识别 |
 | `endpoint` | 是 | S3 兼容 endpoint，AWS S3 可留空 |
 | `region` | 是 | 区域标识 |
-| `name` | 否 | 显示名称，不填自动根据 endpoint 识别 |
 | `buckets` | 否 | 指定展示的桶列表，留空列出全部 |
+| `ak` / `sk` | 应用管理 | Access Key ID / Secret Access Key；保存在系统凭据存储或 macOS 加密文件中。仅在 Windows/Linux 系统凭据存储不可用时才会回退写入 YAML。 |
 
 ## 常见 Endpoint
 

@@ -74,20 +74,27 @@ On first launch the account list is empty. Click the gear icon in the sidebar to
 | macOS | `~/Library/Application Support/super-s3/config.yaml` |
 | Windows | `%APPDATA%\super-s3\config.yaml` |
 
-Configuration format (YAML list — one entry per cloud account):
+### Credential Storage
+
+Access Key / Secret Key are kept out of `config.yaml` by default:
+
+| OS | Storage |
+|---|---|
+| macOS | AES-256-GCM encrypted files under `~/Library/Application Support/super-s3/secrets/` (`secrets.key` and `secrets.enc`, owner-only permissions). The app does not access Keychain, so unsigned builds do not repeatedly prompt for Keychain access. |
+| Windows / Linux | OS credential store (Windows Credential Manager / Linux Secret Service). If the OS credential store is unavailable, credentials fall back to plaintext in `config.yaml`. |
+
+Configuration format (YAML list — one entry per cloud account; credentials are managed by the app):
 
 ```yaml
-- name: "Huawei Cloud OBS"        # Optional; auto-detected if omitted
-  ak: YOUR_ACCESS_KEY
-  sk: YOUR_SECRET_KEY
+- id: "0f7c2a1e-..."              # Assigned automatically
+  name: "Huawei Cloud OBS"        # Optional; auto-detected if omitted
   endpoint: "https://obs.cn-east-3.myhuaweicloud.com"
   region: cn-east-3
   buckets:                         # Leave empty to list all buckets
     - my-bucket-1
 
-- name: "Alibaba Cloud OSS"
-  ak: YOUR_ACCESS_KEY
-  sk: YOUR_SECRET_KEY
+- id: "8a4d3b2c-..."
+  name: "Alibaba Cloud OSS"
   endpoint: "https://oss-cn-beijing.aliyuncs.com"
   region: oss-cn-beijing
   buckets: []
@@ -95,12 +102,12 @@ Configuration format (YAML list — one entry per cloud account):
 
 | Field | Required | Description |
 |---|---|---|
-| `ak` | Yes | Access Key ID |
-| `sk` | Yes | Secret Access Key |
+| `id` | Auto | Account identifier assigned by the app |
+| `name` | No | Display name; auto-detected from endpoint if omitted |
 | `endpoint` | Yes | S3-compatible endpoint; can be left empty for AWS S3 |
 | `region` | Yes | Region identifier |
-| `name` | No | Display name; auto-detected from endpoint if omitted |
 | `buckets` | No | Specific buckets to display; leave empty to list all |
+| `ak` / `sk` | Managed | Access Key ID / Secret Access Key; stored in the OS credential store or macOS encrypted file. Only written to YAML as a Windows/Linux fallback when the OS credential store is unavailable. |
 
 ## Common Endpoints
 

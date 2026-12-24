@@ -37,8 +37,10 @@ impl Default for TransferConfig {
 }
 
 /// YAML config entry — one S3-compatible account.
-/// After migration, ak/sk are stored in OS keyring (keyed by id);
-/// the YAML only holds the id and non-sensitive fields.
+/// Credentials are stored outside YAML (OS credential store on Windows/Linux,
+/// encrypted local file on macOS) and keyed by id; YAML normally only holds
+/// the id and non-sensitive fields.  On Windows/Linux, ak/sk remain in YAML as
+/// a fallback when the OS credential store is unavailable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountConfig {
     #[serde(default)]

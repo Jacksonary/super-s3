@@ -1,3 +1,4 @@
+use crate::secrets::{self, AccountCredentials};
 use crate::types::{AccountConfig, HistoryEntry, TransferConfig};
 use aws_credential_types::Credentials;
 use aws_sdk_s3::config::{BehaviorVersion, Region, SharedCredentialsProvider};
@@ -52,29 +53,22 @@ fn config_lock() -> &'static Mutex<()> {
     CONFIG_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-// ─── Keyring helpers ─────────────────────────────────────────────────────────
+// ─── Credential helpers ──────────────────────────────────────────────────────
 
-const KEYRING_SERVICE: &str = "super-s3";
-
-fn kr_entry(key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, key).map_err(|e| format!("keyring: {e}"))
+fn credential_entries(accounts: &[AccountConfig]) -> Vec<AccountCredentials> {
+    accounts
+        .iter()
+        .map(|account| AccountCredentials {
+            account_id: account.id.clone().expect("account id must be assigned first"),
+            ak: account.ak.clone(),
+            sk: account.sk.clone(),
+        })
+        .collect()
 }
 
-fn keyring_store(uuid: &str, ak: &str, sk: &str) -> Result<(), String> {
-    kr_entry(&format!("{uuid}:ak"))?.set_password(ak).map_err(|e| format!("keyring store: {e}"))?;
-    kr_entry(&format!("{uuid}:sk"))?.set_password(sk).map_err(|e| format!("keyring store: {e}"))?;
-    Ok(())
-}
-
-fn keyring_load(uuid: &str) -> Result<(String, String), String> {
-    let ak = kr_entry(&format!("{uuid}:ak"))?.get_password().map_err(|e| format!("keyring load: {e}"))?;
-    let sk = kr_entry(&format!("{uuid}:sk"))?.get_password().map_err(|e| format!("keyring load: {e}"))?;
-    Ok((ak, sk))
-}
-
-pub fn keyring_delete(uuid: &str) {
-    if let Ok(e) = kr_entry(&format!("{uuid}:ak")) { let _ = e.delete_credential(); }
-    if let Ok(e) = kr_entry(&format!("{uuid}:sk")) { let _ = e.delete_credential(); }
+/// Remove stored credentials for a deleted account.
+pub fn delete_credentials(uuid: &str) -> Result<(), String> {
+    secrets::delete_credentials(uuid)
 }
 
 fn ensure_id(account: &mut AccountConfig) {
@@ -170,7 +164,7 @@ pub fn config_path() -> PathBuf {
     base.join("super-s3").join("config.yaml")
 }
 
-/// Read raw YAML into Vec<AccountConfig> without keyring enrichment.
+/// Read raw YAML into Vec<AccountConfig> without loading credentials.
 fn read_yaml() -> Result<Vec<AccountConfig>, String> {
     let path = config_path();
     if !path.exists() {
@@ -206,8 +200,8 @@ pub fn read_yaml_ids() -> Vec<String> {
 }
 
 /// Write Vec<AccountConfig> to YAML.
-/// Credentials are stripped only for accounts where `keyring_ok[i]` is true.
-fn write_yaml(accounts: &[AccountConfig], keyring_ok: &[bool]) -> Result<(), String> {
+/// Credentials are stripped for accounts where `strip[i]` is true.
+fn write_yaml(accounts: &[AccountConfig], strip: &[bool]) -> Result<(), String> {
     let path = config_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -217,7 +211,7 @@ fn write_yaml(accounts: &[AccountConfig], keyring_ok: &[bool]) -> Result<(), Str
         .iter()
         .enumerate()
         .map(|(i, a)| {
-            if keyring_ok.get(i).copied().unwrap_or(false) {
+            if strip.get(i).copied().unwrap_or(false) {
                 AccountConfig { ak: String::new(), sk: String::new(), ..a.clone() }
             } else {
                 a.clone()
@@ -230,54 +224,112 @@ fn write_yaml(accounts: &[AccountConfig], keyring_ok: &[bool]) -> Result<(), Str
     Ok(())
 }
 
-/// Load config from YAML + keyring. Handles migration from plaintext.
+/// Load config from YAML and the platform credential store.
+///
+/// macOS uses the encrypted local file and never leaves credentials in YAML;
+/// plaintext credentials found in YAML (for example from a manual edit) are
+/// migrated to the encrypted file and removed.  Windows/Linux keep the OS
+/// keyring with the plaintext YAML fallback when the keyring is unavailable.
 pub fn load_config() -> Result<Vec<AccountConfig>, String> {
     let _guard = config_lock().lock().unwrap();
     let mut accounts = read_yaml()?;
     let mut needs_save = false;
-    let mut keyring_ok = vec![false; accounts.len()];
+    let file_backend = secrets::uses_file_backend();
 
-    for (i, acct) in accounts.iter_mut().enumerate() {
+    for acct in &mut accounts {
         if acct.id.is_none() {
             ensure_id(acct);
             needs_save = true;
         }
-        let uuid = acct.id.as_ref().unwrap();
+    }
 
-        if !acct.ak.is_empty() && !acct.sk.is_empty() {
-            // Plaintext credentials in YAML → migrate to keyring
-            if keyring_store(uuid, &acct.ak, &acct.sk).is_ok() {
-                keyring_ok[i] = true;
-                needs_save = true;
+    // Migrate plaintext credentials from YAML into the platform store.
+    let mut persisted = vec![false; accounts.len()];
+    if file_backend {
+        let entries: Vec<AccountCredentials> = accounts
+            .iter()
+            .filter(|acct| !acct.ak.is_empty() || !acct.sk.is_empty())
+            .map(|acct| AccountCredentials {
+                account_id: acct.id.clone().expect("account id assigned above"),
+                ak: acct.ak.clone(),
+                sk: acct.sk.clone(),
+            })
+            .collect();
+        if !entries.is_empty() {
+            // The encrypted file is written atomically; failure aborts instead
+            // of leaving credentials in YAML.
+            secrets::upsert_credentials(&entries)?;
+            needs_save = true;
+        }
+    } else {
+        for (i, acct) in accounts.iter().enumerate() {
+            if !acct.ak.is_empty() && !acct.sk.is_empty() {
+                let uuid = acct.id.as_ref().expect("account id assigned above");
+                if secrets::store_credentials(uuid, &acct.ak, &acct.sk).is_ok() {
+                    persisted[i] = true;
+                    needs_save = true;
+                }
+                // If the keyring is unavailable, keep plaintext in YAML as fallback.
             }
-            // ak/sk stay in memory regardless for this session
-        } else if let Ok((ak, sk)) = keyring_load(uuid) {
-            acct.ak = ak;
-            acct.sk = sk;
+        }
+    }
+
+    // Load credentials from the platform store for accounts that need them.
+    for acct in &mut accounts {
+        let has_any_yaml_credentials = !acct.ak.is_empty() || !acct.sk.is_empty();
+        let has_complete_yaml_credentials = !acct.ak.is_empty() && !acct.sk.is_empty();
+        let should_load = if file_backend {
+            // macOS migrated any plaintext above, including partial credentials.
+            !has_any_yaml_credentials
+        } else {
+            // Windows/Linux: complete plaintext was handled (or kept as fallback)
+            // above; empty or partial entries still try the keyring as before.
+            !has_complete_yaml_credentials
+        };
+        if !should_load {
+            continue;
+        }
+        let uuid = acct.id.as_ref().expect("account id assigned above");
+        match secrets::load_credentials(uuid) {
+            Ok(Some((ak, sk))) => {
+                acct.ak = ak;
+                acct.sk = sk;
+            }
+            Ok(None) => {}
+            Err(error) if file_backend => return Err(error),
+            Err(_) => {} // Windows/Linux: keyring unavailable/missing; keep existing behavior.
         }
     }
 
     if needs_save {
-        write_yaml(&accounts, &keyring_ok)?;
+        // macOS YAML must never contain credentials, including values loaded
+        // from the encrypted file when another account triggered the save.
+        let strip = if file_backend {
+            vec![true; accounts.len()]
+        } else {
+            persisted
+        };
+        write_yaml(&accounts, &strip)?;
     }
 
     Ok(accounts)
 }
 
-/// Save config: store credentials in keyring, write YAML without secrets.
-/// If keyring is unavailable for an account, its credentials stay in YAML as fallback.
+/// Save config: store credentials in the platform credential store and write
+/// YAML without secrets.
+///
+/// macOS always strips credentials and returns an error if the encrypted file
+/// cannot be written.  Windows/Linux strip credentials where the OS keyring
+/// accepted them and keep plaintext in YAML as fallback where it did not.
 pub fn save_config(accounts: &[AccountConfig]) -> Result<(), String> {
     let _guard = config_lock().lock().unwrap();
     let mut accounts = accounts.to_vec();
-    let mut keyring_ok = vec![false; accounts.len()];
-    for (i, acct) in accounts.iter_mut().enumerate() {
+    for acct in &mut accounts {
         ensure_id(acct);
-        let uuid = acct.id.as_ref().unwrap();
-        if !acct.ak.is_empty() && !acct.sk.is_empty() {
-            keyring_ok[i] = keyring_store(uuid, &acct.ak, &acct.sk).is_ok();
-        }
     }
-    write_yaml(&accounts, &keyring_ok)
+    let entries = credential_entries(&accounts);
+    let persisted = secrets::save_credentials(&entries)?;
+    write_yaml(&accounts, &persisted)
 }
 
 /// Check if the endpoint is Qiniu Kodo (needs V1 list fallback).

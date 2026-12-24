@@ -27,7 +27,8 @@ base64 = "0.21"
 thiserror = "2"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+aes-gcm = "0.10"
+rand = "0.8"
 tauri-plugin-process = "2.3.1"
 
 [build-dependencies]
@@ -36,6 +37,9 @@ tauri-build = { version = "2", features = [] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = { version = "3", features = ["windows-native", "sync-secret-service"] }
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2.4.2"

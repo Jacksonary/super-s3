@@ -14,12 +14,14 @@ pub fn put_config(accounts: Vec<AccountConfig>) -> Result<serde_json::Value, Str
 
     s3client::save_config(&accounts)?;
 
-    // Clean up keyring entries for deleted accounts.
+    // Clean up stored credentials for deleted accounts.
     // Re-read saved IDs (which now include newly-assigned UUIDs for added accounts).
+    // On macOS save_config already reconciled the encrypted file; deletion is
+    // idempotent.  Windows/Linux remove the OS keyring entries here.
     let new_ids: std::collections::HashSet<String> = s3client::read_yaml_ids().into_iter().collect();
     for old_id in &old_ids {
         if !new_ids.contains(old_id) {
-            s3client::keyring_delete(old_id);
+            s3client::delete_credentials(old_id)?;
         }
     }
 

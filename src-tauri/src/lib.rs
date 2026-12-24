@@ -2,6 +2,7 @@ use tauri::Manager;
 
 mod commands;
 mod s3client;
+mod secrets;
 mod task_registry;
 pub mod types;
 
