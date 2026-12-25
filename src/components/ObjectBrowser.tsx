@@ -12,6 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
   Typography,
   Spin,
   Modal,
+  App as AntdApp,
   Form,
   theme,
   Badge,
@@ -41,7 +42,7 @@ import {
   InboxOutlined,
   InfoCircleOutlined,
 } from "@ant-design/icons";
-import { save, open, ask } from "@tauri-apps/plugin-dialog";
+import { save, open } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -68,6 +69,7 @@ interface Props {
 
 export function ObjectBrowser({ target, transferConfig, uploads, downloads, setUploads, setDownloads, uploadTaskCounter }: Props) {
   const { token } = theme.useToken();
+  const { modal } = AntdApp.useApp();
   const { accountId, bucket } = target;
 
   const recordHistory = (
@@ -521,10 +523,29 @@ export function ObjectBrowser({ target, transferConfig, uploads, downloads, setU
         names.length <= 3
           ? names.join(", ")
           : `${names.slice(0, 3).join(", ")} and ${names.length - 3} more`;
-      const overwrite = await ask(
-        `${label} already exist in this directory. Overwrite?`,
-        { title: "File already exists", kind: "warning", okLabel: "Overwrite", cancelLabel: "Cancel" }
-      );
+      const overwrite = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (value: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        modal.confirm({
+          title: "File already exists",
+          content: (
+            <div>
+              <div>The following already exist in this directory and will be overwritten:</div>
+              <div style={{ marginTop: 8, wordBreak: "break-all" }}>{label}</div>
+            </div>
+          ),
+          okText: "Overwrite",
+          cancelText: "Cancel",
+          okButtonProps: { danger: true },
+          onOk: () => finish(true),
+          onCancel: () => finish(false),
+          afterClose: () => finish(false),
+        });
+      });
       if (!overwrite) return;
     }
     doUploadEntries(entries);

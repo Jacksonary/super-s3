@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Layout, theme, Typography, ConfigProvider } from "antd";
+import { Layout, theme, Typography, ConfigProvider, App as AntdApp } from "antd";
 import { CloudServerOutlined } from "@ant-design/icons";
 import { listen } from "@tauri-apps/api/event";
 import { Sidebar } from "./components/Sidebar";
@@ -249,7 +249,9 @@ export default function App() {
           token: isDark ? { colorBgLayout: "#111213" } : { colorBgLayout: "#f0f2f5" },
         }}
       >
-        <AppContent isDark={isDark} onThemeToggle={toggleTheme} />
+        <AntdApp component={false}>
+          <AppContent isDark={isDark} onThemeToggle={toggleTheme} />
+        </AntdApp>
       </ConfigProvider>
     </div>
   );
